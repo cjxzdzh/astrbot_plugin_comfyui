@@ -21,7 +21,18 @@
     "description": "query_wait 等待阈值（秒）",
     "type": "int",
     "default": 30,
-    "hint": "预计剩余 < 该值时阻塞到完成再返回；>= 该值则先等该秒数再返回剩余时间。建议 10～120"
+    "hint": "预估剩余 < 该值时阻塞到完成再返回；>= 该值则先返回剩余时间。建议 10~120"
+  },
+  "_history_section": {
+    "description": "=== 历史记录清理 ===",
+    "type": "text",
+    "invisible": true
+  },
+  "auto_cleanup_hours": {
+    "description": "自动清理历史记录（小时）",
+    "type": "int",
+    "default": 48,
+    "hint": "超过此时间的历史记录会被自动清理。设为 0 禁用自动清理。每次调用 comfyui_query_wait 时自动执行清理"
   },
   "_webui_section": {
     "description": "=== 工作流管理页 ===",

@@ -24,12 +24,16 @@ def create_app(
     load_meta: Callable[[], Dict[str, str]],
     save_meta: Callable[[Dict[str, str]], None],
     plugin_data_dir: Optional[Path] = None,
+    cleanup_history_func: Optional[Callable[[], int]] = None,
 ) -> web.Application:
     app = web.Application()
     if plugin_data_dir is None:
         plugin_data_dir = workflows_dir.parent
     output_media_dir = plugin_data_dir.resolve().parent.parent / "agent" / "comfyui" / "input"
     tmp_dir = plugin_data_dir / "tmp"
+    
+    # 保存清理历史记录的函数引用
+    _cleanup_history = cleanup_history_func
 
     async def list_handler(_: web.Request) -> web.Response:
         """GET /api/list：列出 workflows 目录下所有 .json 及备注。"""
@@ -91,6 +95,25 @@ def create_app(
         save_meta(meta)
         return web.json_response({"ok": True})
 
+    async def description_detailed_handler(request: web.Request) -> web.Response:
+        """POST /api/description_detailed：保存某个文件的详细说明。body: {"filename":"x.json","description":"..."}"""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        filename = _safe_basename(body.get("filename") or "")
+        description = (body.get("description") or "").strip()
+        if not filename or not filename.endswith(".json"):
+            return web.json_response({"ok": False, "error": "invalid filename"}, status=400)
+        if not (workflows_dir / filename).exists():
+            return web.json_response({"ok": False, "error": "file not found in workflows"}, status=404)
+        meta = load_meta()
+        if filename not in meta:
+            meta[filename] = {"short": "", "detailed": ""}
+        meta[filename]["detailed"] = description
+        save_meta(meta)
+        return web.json_response({"ok": True})
+
     async def rename_handler(request: web.Request) -> web.Response:
         """POST /api/rename：重命名文件。body: {"old_name":"a.json","new_name":"b.json"}"""
         try:
@@ -148,6 +171,34 @@ def create_app(
                         except Exception:
                             pass
         return web.json_response({"ok": True, "deleted": deleted, "dirs": [str(output_media_dir), str(tmp_dir)]})
+    async def clear_history_handler(request: web.Request) -> web.Response:
+        """POST /api/clear_history：清理历史生成记录，释放内存。body: {"hours": 48}"""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        
+        hours = body.get("hours", 48)
+        try:
+            hours = int(hours)
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "hours must be an integer"}, status=400)
+        
+        if hours < 0:
+            hours = 0
+        
+        # 调用清理函数
+        if _cleanup_history:
+            try:
+                deleted_count = _cleanup_history()
+                message = f"已清理 {deleted_count} 条历史记录 (保留{hours}小时内)"
+            except Exception as e:
+                return web.json_response({"ok": False, "error": str(e)}, status=500)
+        else:
+            return web.json_response({"ok": False, "error": "cleanup function not available"}, status=500)
+        
+        return web.json_response({"ok": True, "message": message, "hours": hours})
+
 
     async def index_handler(_: web.Request) -> web.Response:
         """GET /：返回管理页 HTML。"""
@@ -158,9 +209,11 @@ def create_app(
     app.router.add_get("/api/list", list_handler)
     app.router.add_post("/api/upload", upload_handler)
     app.router.add_post("/api/description", description_handler)
+    app.router.add_post("/api/description_detailed", description_detailed_handler)
     app.router.add_post("/api/rename", rename_handler)
     app.router.add_post("/api/delete", delete_handler)
     app.router.add_post("/api/clear_cache", clear_cache_handler)
+    app.router.add_post("/api/clear_history", clear_history_handler)
     return app
 
 
@@ -200,6 +253,9 @@ _INDEX_HTML = """<!DOCTYPE html>
     <button type="button" id="uploadBtn">上传 .json</button>
     <span style="margin-left: 1rem;"></span>
     <button type="button" id="clearCacheBtn" class="btn-del" title="删除 data/agent/comfyui/input 与插件 tmp 下的图片/视频缓存，释放空间">清理本地缓存</button>
+    <span style="margin-left: 1rem;"></span>
+    <button type="button" id="clearHistoryBtn" class="btn-del" title="清理历史生成记录，释放内存">清理历史记录</button>
+    <input type="number" id="historyHours" value="48" min="0" style="width: 60px; padding: 4px; background: #3c3c3c; color: #d4d4d4; border: 1px solid #555; border-radius: 4px;" title="保留最近几小时的记录（0表示全部清理）"> 小时
   </div>
   <div id="msg"></div>
   <table>
@@ -224,7 +280,8 @@ _INDEX_HTML = """<!DOCTYPE html>
       tbody.innerHTML = files.map(f => `
         <tr data-filename="${f.filename.replace(/"/g, '&quot;')}">
           <td>${f.filename}</td>
-          <td class="desc"><textarea rows="2" placeholder="简要说明该工作流用途，供 LLM 选择">${(f.description || '').replace(/</g, '&lt;')}</textarea></td>
+          <td class="desc"><textarea rows="2" placeholder="简要说明（50字内），供 LLM 选择" maxlength="50">${(f.description?.short || '').replace(/</g, '&lt;')}</textarea></td>
+          <td class="desc-detailed"><textarea rows="4" placeholder="详细说明，不限制字数，供 comfyui_get_workflow_detail 查询">${(f.description?.detailed || '').replace(/</g, '&lt;')}</textarea></td>
           <td class="act">
             <button class="btn-save">保存说明</button>
             <button class="btn-rename">重命名</button>
@@ -236,8 +293,13 @@ _INDEX_HTML = """<!DOCTYPE html>
         btn.onclick = async () => {
           const row = btn.closest('tr');
           const filename = row.dataset.filename;
-          const description = row.querySelector('textarea').value;
-          try { await api('/api/description', { filename, description }); msg('已保存说明', true); } catch (e) { msg(e.message, false); }
+          const description = row.querySelector('td.desc textarea').value;
+          const detailed = row.querySelector('td.desc-detailed textarea').value;
+          try { 
+            await api('/api/description', { filename, description }); 
+            await api('/api/description_detailed', { filename, description: detailed }); 
+            msg('已保存说明', true); 
+          } catch (e) { msg(e.message, false); }
         };
       });
       tbody.querySelectorAll('.btn-rename').forEach(btn => {
@@ -279,6 +341,14 @@ _INDEX_HTML = """<!DOCTYPE html>
         msg('已删除 ' + (data.deleted || 0) + ' 个缓存文件', true);
       } catch (e) { msg(e.message, false); }
     };
+    document.getElementById('clearHistoryBtn').onclick = async () => {
+      const hours = prompt('请输入要保留的小时数（删除该时间之前的记录）：', '48');
+      if (!hours) return;
+      try {
+        const data = await api('/api/clear_history', { hours: parseInt(hours) });
+        msg(data.message || '历史记录已清理', true);
+      } catch (e) { msg(e.message, false); }
+    };
     loadList();
   </script>
 </body>
@@ -299,10 +369,11 @@ class ManagementServer:
         load_meta: Callable[[], Dict[str, str]],
         save_meta: Callable[[Dict[str, str]], None],
         plugin_data_dir: Optional[Path] = None,
+        cleanup_history_func: Optional[Callable[[], int]] = None,
     ):
         if plugin_data_dir is None:
             plugin_data_dir = workflows_dir.parent
-        self.app = create_app(workflows_dir, meta_path, load_meta, save_meta, plugin_data_dir=plugin_data_dir)
+        self.app = create_app(workflows_dir, meta_path, load_meta, save_meta, plugin_data_dir=plugin_data_dir, cleanup_history_func=cleanup_history_func)
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._started = False

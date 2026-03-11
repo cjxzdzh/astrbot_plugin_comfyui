@@ -8,6 +8,41 @@ import json
 import os
 import tempfile
 import uuid
+
+
+async def _download_url_to_local(url: str) -> str:
+    """下载远程图片到本地临时目录，返回本地路径。"""
+    if not url:
+        return url
+    try:
+        import uuid
+        from pathlib import Path
+        # 使用 comfyui input 目录
+        local_dir = Path("/home/ubuntu/AstrBot/data/agent/comfyui/input")
+        local_dir.mkdir(parents=True, exist_ok=True)
+        # 生成唯一文件名
+        ext = ".png"
+        if "." in url:
+            path_parts = url.split("?")[0].split("/")
+            if path_parts:
+                fname = path_parts[-1]
+                if "." in fname:
+                    ext = "." + fname.split(".")[-1]
+                    if ext not in [".png", ".jpg", ".jpeg", ".gif", ".webp"]:
+                        ext = ".png"
+        local_name = f"temp_{uuid.uuid4().hex}{ext}"
+        local_path = local_dir / local_name
+        # 下载
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            r = await client.get(url)
+            if r.status_code == 200:
+                async with aiofiles.open(local_path, "wb") as f:
+                    await f.write(r.content)
+                return str(local_path.resolve())
+    except Exception as e:
+        import logging
+        logging.getLogger().warning(f"Download URL to local failed: {e}")
+    return url
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -57,8 +92,12 @@ WAIT_THRESHOLD_SECONDS = 30
 _session_pending: Dict[str, Dict[str, Any]] = {}
 
 # 以 ComfyUI 返回的 prompt_id（UUID）为唯一键的任务注册表，便于跨轮次/跨会话按任务 ID 查询
-# prompt_id -> { "server_ip", "client_id", "session_key" }
+# prompt_id -> { "server_ip", "client_id", "session_key", "session_tag" }
 _task_registry: Dict[str, Dict[str, Any]] = {}
+
+# session_tag（角色标识）-> 任务 prompt_id 列表，用于批量管理多任务
+# LLM 需要提供自己的唯一标识（如 QQ 号或昵称）来追踪所有任务
+_session_tag_tasks: Dict[str, List[str]] = {}
 
 # 占位符：LLM 在回复中写入此字符串，on_decorating_result 会替换为实际媒体（解决工具内拿不到 session_id / LLM 误用 record 发视频的问题）
 COMFYUI_IMAGE_PLACEHOLDER = "[COMFYUI_IMAGE]"
@@ -80,15 +119,28 @@ def _ensure_workflows_dir() -> None:
     WORKFLOWS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _load_workflow_meta() -> Dict[str, str]:
-    """从 workflow_meta.json 读取 filename -> description。"""
+def _load_workflow_meta() -> Dict[str, Any]:
+    """从 workflow_meta.json 读取，返回 filename -> {short, detailed} 格式。"""
     if not META_PATH.exists():
         return {}
     try:
         data = json.loads(META_PATH.read_text(encoding="utf-8"))
-        return data.get("descriptions", data) if isinstance(data, dict) else {}
+        if isinstance(data, dict):
+            # 检查是否是旧格式（直接是 filename -> string）
+            descriptions = data.get("descriptions", data)
+            result = {}
+            for k, v in descriptions.items():
+                if isinstance(v, str):
+                    # 旧格式，转为新格式
+                    result[k] = {"short": v[:50] if len(v) > 50 else v, "detailed": v}
+                elif isinstance(v, dict):
+                    result[k] = v
+                else:
+                    result[k] = {"short": "", "detailed": ""}
+            return result
     except Exception:
         return {}
+    return {}
 
 
 def _load_workflow_text_slots() -> Dict[str, List[str]]:
@@ -124,8 +176,8 @@ async def _load_workflow_descriptions(config: Any) -> Dict[str, str]:
         return {}
 
 
-def _save_workflow_meta(descriptions: Dict[str, str]) -> None:
-    """将 filename -> description 写入 workflow_meta.json，保留已有 text_slots 等字段。"""
+def _save_workflow_meta(descriptions: Dict[str, Any]) -> None:
+    """将 filename -> {short, detailed} 写入 workflow_meta.json，保留已有 text_slots 等字段。"""
     PLUGIN_DATA_DIR.mkdir(parents=True, exist_ok=True)
     existing: Dict[str, Any] = {}
     if META_PATH.exists():
@@ -220,6 +272,51 @@ def _get_session_id_from_context(context: Any) -> Optional[str]:
     return None
 
 
+def _get_sender_id_from_context(context: Any) -> Optional[str]:
+    """从工具调用的 context 中解析发送者的 QQ 号（user_id）。"""
+    try:
+        agent_ctx = getattr(context, "context", None)
+        event = getattr(agent_ctx, "event", None) if agent_ctx else None
+        if event is None and agent_ctx is not None:
+            event = getattr(getattr(agent_ctx, "context", None), "event", None)
+        if event is None and agent_ctx is not None and hasattr(agent_ctx, "extra"):
+            extra = getattr(agent_ctx, "extra", None) or {}
+            if isinstance(extra, dict):
+                event = extra.get("event")
+        if event is None:
+            return None
+        # 尝试从 event 获取 sender 或 user_id
+        if hasattr(event, "get_sender_id"):
+            uid = event.get_sender_id()
+            if uid is not None:
+                return str(uid)
+        if hasattr(event, "user_id"):
+            uid = getattr(event, "user_id", None)
+            if uid is not None:
+                return str(uid)
+        if hasattr(event, "sender"):
+            sender = getattr(event, "sender", None)
+            if sender:
+                if hasattr(sender, "user_id"):
+                    uid = getattr(sender, "user_id", None)
+                    if uid is not None:
+                        return str(uid)
+        if hasattr(event, "message_obj"):
+            mobj = getattr(event, "message_obj", None)
+            if mobj:
+                if hasattr(mobj, "sender"):
+                    sender = getattr(mobj, "sender", None)
+                    if sender and hasattr(sender, "user_id"):
+                        return str(getattr(sender, "user_id", None))
+                if hasattr(mobj, "user_id"):
+                    uid = getattr(mobj, "user_id", None)
+                    if uid is not None:
+                        return str(uid)
+    except Exception as e:
+        logger.debug("get_sender_id_from_context: %s", e)
+    return None
+
+
 def _is_local_image_url(url: str, server_ip: Optional[str] = None) -> bool:
     """判断是否为 QQ 无法访问的本地地址（127.0.0.1 / localhost / 内网）。"""
     if not url or not isinstance(url, str):
@@ -288,7 +385,8 @@ async def _save_image_to_persistent_path(temp_path: str, session_key: str) -> Op
         out_dir = _get_comfyui_output_image_dir()
         safe_key = "".join(c if c.isalnum() or c in "-_" else "_" for c in (session_key or "default")[:32])
         ext = Path(temp_path).suffix or ".png"
-        name = f"comfyui_out_{safe_key}_{uuid.uuid4().hex[:8]}{ext}"
+        # 使用完整的 UUID 避免同一秒内生成重复文件名
+        name = f"comfyui_out_{safe_key}_{uuid.uuid4().hex}{ext}"
         dest = out_dir / name
         async with aiofiles.open(temp_path, "rb") as f:
             data = await f.read()
@@ -320,7 +418,8 @@ async def _save_video_to_persistent_path(temp_path: str, session_key: str) -> Op
         out_dir = _get_comfyui_output_image_dir()
         safe_key = "".join(c if c.isalnum() or c in "-_" else "_" for c in (session_key or "default")[:32])
         ext = Path(temp_path).suffix or ".mp4"
-        name = f"comfyui_out_{safe_key}_{uuid.uuid4().hex[:8]}{ext}"
+        # 使用完整的 UUID 避免同一秒内生成重复文件名
+        name = f"comfyui_out_{safe_key}_{uuid.uuid4().hex}{ext}"
         dest = out_dir / name
         async with aiofiles.open(temp_path, "rb") as f:
             data = await f.read()
@@ -843,10 +942,7 @@ class ComfyUIListWorkflowsTool(FunctionTool[AstrAgentContext]):
     """查询当前可用的 ComfyUI 工作流列表及说明、所需参数，供 LLM 选择工作流时使用。"""
 
     name: str = "comfyui_list_workflows"
-    description: str = (
-        "Query the list of available ComfyUI workflows. Returns workflow name, user-defined description, "
-        "and required inputs (texts/images/videos). Use this before comfyui_execute. When calling execute, generate texts according to each workflow's description and text_slots (e.g. '根据图2的XX修改图1'), not just image content description."
-    )
+    description: str = "列出所有可用的 ComfyUI 工作流名称及详细说明（包括文本参数说明）。"
     parameters: dict = Field(
         default_factory=lambda: {
             "type": "object",
@@ -862,36 +958,99 @@ class ComfyUIListWorkflowsTool(FunctionTool[AstrAgentContext]):
             return "Plugin config not available."
         server_ip, _ = _get_server_config(config)
         descriptions = await _load_workflow_descriptions(config)
+        text_slots = _load_workflow_text_slots()
         wf_dir = _get_workflow_dir()
         workflows = list_workflows_in_dir(wf_dir)
         if not workflows:
             return "No workflow files found. Please upload workflow JSON files to the plugin workflows directory or use /comfyui upload."
-        lines = [
-            "Available workflows. When calling comfyui_execute you MUST pass the required inputs:",
-            "- workflow_name: exact name below; texts: array of strings; images: from user message auto-used, OR pass image_urls (URL or local path) when message has no image; videos: array of .mp4 filenames if needed.",
-            "- Important: texts must be generated according to each workflow's description and text_slots below (e.g. '根据图2的XX修改图1'), NOT just the raw image content description from vision—read the workflow description and produce the required style of text.",
-            "",
-        ]
-        text_slots_map = _load_workflow_text_slots()
+        
+        # 返回工作流名称和简短说明
+        lines = ["Available workflows:"]
         for w in workflows:
             name = w["name"]
-            desc = descriptions.get(w["filename"], "") or "(no description)"
-            t, i, v = w["texts"], w["images"], w.get("videos", 0)
-            req_parts = []
-            if t > 0:
-                slots = text_slots_map.get(w["filename"])
-                if isinstance(slots, list) and len(slots) >= t:
-                    slot_desc = ", ".join(slots[:t])
-                    req_parts.append(f"{t} text(s) (required, in order: {slot_desc})")
-                else:
-                    req_parts.append(f"{t} text(s) (required, pass as texts array)")
-            if i > 0:
-                req_parts.append(f"{i} image(s) (required: from user message, or pass image_urls: URL or local path, e.g. from get_image_from_context)")
-            if v > 0:
-                req_parts.append(f"{v} video(s) (required, pass as videos array)")
-            req_str = "; ".join(req_parts) if req_parts else "no extra inputs"
-            lines.append(f"- {name}: {desc}. Required: {req_str}")
+            filename = w.get("filename", "")
+            # 取简短说明
+            desc_data = descriptions.get(filename, {})
+            if isinstance(desc_data, dict):
+                short_desc = desc_data.get("short", "") or "(无说明)"
+            else:
+                short_desc = str(desc_data)[:50] if desc_data else "(无说明)"
+            slots = text_slots.get(filename, [])
+            slot_info = ""
+            if slots:
+                slot_info = f" | Text slots: {', '.join(slots)}"
+            lines.append(f"- {name}: {short_desc}{slot_info}")
+        
         return "\n".join(lines)
+
+
+class ComfyUIGetWorkflowDetailTool(FunctionTool[AstrAgentContext]):
+    """
+    获取指定工作流的详细说明。
+    当需要了解某个工作流的详细用途、参数说明时使用。
+    """
+
+    name: str = "comfyui_get_workflow_detail"
+    description: str = "获取指定工作流的详细说明。"
+    parameters: dict = Field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "workflow_name": {
+                    "type": "string",
+                    "description": "工作流名称（从 comfyui_list_workflows 获取）。",
+                },
+            },
+            "required": ["workflow_name"],
+        }
+    )
+
+    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> ToolExecResult:
+        logger.info("[ComfyUI Tool] comfyui_get_workflow_detail called with args: %s", kwargs)
+        workflow_name = (kwargs.get("workflow_name") or "").strip()
+        if not workflow_name:
+            return "workflow_name is required."
+        
+        config = _plugin_config
+        if not config:
+            return "Plugin config not available."
+        
+        descriptions = await _load_workflow_descriptions(config)
+        text_slots = _load_workflow_text_slots()
+        wf_dir = _get_workflow_dir()
+        workflows = list_workflows_in_dir(wf_dir)
+        
+        # 查找对应的工作流
+        target_wf = None
+        for w in workflows:
+            if w["name"] == workflow_name:
+                target_wf = w
+                break
+        
+        if not target_wf:
+            return f"Workflow '{workflow_name}' not found."
+        
+        filename = target_wf.get("filename", "")
+        desc_data = descriptions.get(filename, {})
+        
+        if isinstance(desc_data, dict):
+            short_desc = desc_data.get("short", "")
+            detailed_desc = desc_data.get("detailed", "")
+        else:
+            short_desc = str(desc_data) if desc_data else ""
+            detailed_desc = short_desc
+        
+        slots = text_slots.get(filename, [])
+        
+        result = f"Workflow: {workflow_name}\n"
+        result += f"Filename: {filename}\n"
+        result += f"Short description: {short_desc or '(无)'}\n"
+        result += f"Detailed description: {detailed_desc or '(无)'}\n"
+        if slots:
+            result += f"Text slots: {', '.join(slots)}"
+        
+        return result
+
 
 
 @dataclass
@@ -902,12 +1061,7 @@ class ComfyUIStatusTool(FunctionTool[AstrAgentContext]):
     """
 
     name: str = "comfyui_status"
-    description: str = (
-        "Get ComfyUI queue status (running/pending counts). "
-        "If this session has a submitted task: if estimated wait below threshold blocks until done; "
-        "otherwise waits threshold seconds then returns remaining time. Threshold is configurable in plugin settings. "
-        "When result is video: do NOT call send_message_to_user. Only reply with text containing [COMFYUI_VIDEO]; the plugin will send the video separately."
-    )
+    description: str = "查询 ComfyUI 队列状态，包括运行中/等待中的任务数量。"
     parameters: dict = Field(
         default_factory=lambda: {
             "type": "object",
@@ -998,28 +1152,37 @@ class ComfyUIStatusTool(FunctionTool[AstrAgentContext]):
 @dataclass
 class ComfyUIQueryWaitTool(FunctionTool[AstrAgentContext]):
     """
-    按任务 ID（prompt_id）或当前会话查询 ComfyUI 任务状态。
-    ComfyUI 提交后返回的 Task ID 即 prompt_id（UUID），可跨轮次用 task_id 指定要查询的任务。
+    查询 ComfyUI 任务状态并等待完成。
+    ⚠️ 重要：查询时传入 session_tag（发送者的 QQ 号），会自动返回该用户提交的所有任务结果。
+    如果需要生成 N 张图，先用 comfyui_execute 调用 N 次（每次返回不同 task_id），
+    然后调用本工具一次（带 session_tag），批量获取所有任务结果。
     """
 
     name: str = "comfyui_query_wait"
-    description: str = (
-        "Query ComfyUI task status by task_id (prompt_id from comfyui_execute) or current session. "
-        "When user asks 'is my task done' or 'check the video', pass the task_id returned by comfyui_execute to query that specific task. "
-        "If task_id omitted, uses last submitted task in this session. "
-        "If remaining wait below threshold, blocks until completion and returns result; otherwise returns estimated remaining time. "
-        "When result is video: do NOT call send_message_to_user. Only reply with text that contains [COMFYUI_VIDEO]; the plugin will send the video as a separate message."
-    )
+    description: str = "批量查询所有任务状态（传入 session_tag）。"
     parameters: dict = Field(
         default_factory=lambda: {
             "type": "object",
             "properties": {
-                "task_id": {
+                "session_tag": {
                     "type": "string",
-                    "description": "Optional. ComfyUI task ID (prompt_id) returned by comfyui_execute. Use this to check a specific task when user asks later (e.g. long-running video).",
+                    "description": "REQUIRED. The sender's QQ number (the person who sent the command). Example: '123456789'. Use this to query all tasks submitted by this user.",
+                },
+                "task_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional. List of specific task IDs (prompt_id) to query. Example: ['uuid1', 'uuid2'].",
+                },
+                "count": {
+                    "type": "integer",
+                    "description": "Optional. Query the most recent N tasks. Default: 20.",
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "Optional. How long to wait (in seconds) before returning results. Min: 30, Max: 900 (15 minutes). Default: 30. Use this to avoid frequent polling.",
                 },
             },
-            "required": [],
+            "required": ["session_tag"],
         }
     )
 
@@ -1029,23 +1192,63 @@ class ComfyUIQueryWaitTool(FunctionTool[AstrAgentContext]):
         config = _plugin_config or {}
         server_ip, client_id_cfg = _get_server_config(config)
         session_key = _get_session_key(context.context)
-        task_id_arg = (kwargs.get("task_id") or "").strip()
-        pending = None
-        if task_id_arg:
-            pending = _task_registry.get(task_id_arg)
-            if pending:
-                pending = dict(pending)
-                session_key = pending.get("session_key") or session_key
-                logger.info("[ComfyUI Tool] Using task from registry: task_id=%s", task_id_arg)
-        if not pending:
-            pending = _session_pending.get(session_key) or _session_pending.get("default")
-        if not pending:
-            # 兜底：本会话无记录但用户可能是「上一轮提交了长任务，这轮来查进度」——若队列里恰好只有一个任务则恢复为该会话的 pending
+        
+        # 支持的查询方式：
+        # 1. session_tag: 查询该标识下所有任务（默认自动填充为发送者的 QQ 号）
+        # 2. task_ids: 精确查询指定任务列表
+        # 3. 兼容旧版: task_id (单个)
+        
+        # 自动获取发送者的 QQ 号作为 session_tag
+        sender_id = _get_sender_id_from_context(context.context)
+        session_tag = (kwargs.get("session_tag") or "").strip()
+        if not session_tag and sender_id:
+            session_tag = sender_id
+            logger.info("[ComfyUI Tool] Auto-filled session_tag with sender_id: %s", session_tag)
+        task_ids_arg = kwargs.get("task_ids") or []
+        if isinstance(task_ids_arg, str):
+            task_ids_arg = [task_ids_arg]
+        task_ids_arg = [tid.strip() for tid in task_ids_arg if tid and isinstance(tid, str)]
+        
+        # 兼容旧版
+        old_task_id = (kwargs.get("task_id") or "").strip()
+        if old_task_id and old_task_id not in task_ids_arg:
+            task_ids_arg.append(old_task_id)
+        
+        # 等待一段时间后再查询（避免频繁轮询）
+        # 默认等待 30 秒，最小 30 秒，最大 900 秒（15 分钟）
+        wait_seconds = kwargs.get("wait_seconds")
+        if wait_seconds is None:
+            wait_seconds = 30
+        else:
+            try:
+                wait_seconds = int(wait_seconds)
+                wait_seconds = max(30, min(900, wait_seconds))  # 限制在 30-900 秒
+            except (ValueError, TypeError):
+                wait_seconds = 30
+        
+        logger.info("[ComfyUI Tool] Will wait %d seconds before querying tasks", wait_seconds)
+        await asyncio.sleep(wait_seconds)
+        
+        # 如果提供了 session_tag，从 session_tag_tasks 获取任务列表
+        if session_tag:
+            all_task_ids = _session_tag_tasks.get(session_tag, [])
+            # 支持 count 参数限制数量，默认最多 20 个
+            count = kwargs.get("count")
+            if count and isinstance(count, int) and count > 0:
+                all_task_ids = all_task_ids[-count:]
+            else:
+                all_task_ids = all_task_ids[-20:]  # 默认最多返回 20 个
+            task_ids_arg = all_task_ids
+            logger.info("[ComfyUI Tool] Query by session_tag '%s', got %d tasks", session_tag, len(task_ids_arg))
+        
+        # 如果仍然没有任务，尝试从队列恢复
+        if not task_ids_arg:
             running_n, pending_n = await _get_queue_status(server_ip)
             if running_n >= 0 and (running_n + pending_n) == 1:
                 first = await _get_first_task_from_queue(server_ip)
                 if first:
                     prompt_id_first, client_id_first = first
+                    task_ids_arg = [prompt_id_first]
                     pending = {
                         "prompt_id": prompt_id_first,
                         "server_ip": server_ip,
@@ -1056,76 +1259,194 @@ class ComfyUIQueryWaitTool(FunctionTool[AstrAgentContext]):
                     if session_key != "default":
                         _session_pending["default"] = pending
                     _task_registry[prompt_id_first] = pending
-                    logger.info("[ComfyUI Tool] Recovered pending from queue for session (1 task in queue): %s", prompt_id_first)
+                    logger.info("[ComfyUI Tool] Recovered pending from queue: %s", prompt_id_first)
+        
+        if not task_ids_arg:
+            return "No pending ComfyUI task found. Submit a workflow with comfyui_execute first."
+        
+        # 批量查询多个任务
+        results = []
+        completed_tasks = []
+        for task_id in task_ids_arg:
+            pending = _task_registry.get(task_id)
             if not pending:
-                return "No pending ComfyUI task in this session. Submit a workflow with comfyui_execute first."
-        prompt_id = pending.get("prompt_id")
-        server_ip = pending.get("server_ip")
-        if not prompt_id or not server_ip:
-            return "Invalid pending task data."
-        remaining = await _estimate_remaining_seconds(server_ip, prompt_id)
-        if remaining == 0:
-            url, ftype, texts = await _get_result_for_prompt(server_ip, prompt_id)
-            for k in list(_session_pending.keys()):
-                if _session_pending.get(k) == pending:
-                    _session_pending.pop(k, None)
-            _task_registry.pop(prompt_id, None)
-            if url:
-                if ftype == "image":
-                    if _is_local_image_url(url, server_ip):
-                        _session_image_url_queue.setdefault(session_key, []).append(url)
-                        extra = (" Text output: " + "; ".join(texts)) if texts else ""
-                        return (
-                            f"Task completed. Output: image. In your reply you MUST include exactly this placeholder to show the result image: {COMFYUI_IMAGE_PLACEHOLDER}. "
-                            f"Do not use any URL or markdown image. Example: '完成！{COMFYUI_IMAGE_PLACEHOLDER} 这是手办化效果。'{extra}"
-                        )
-                    session_id = _get_session_id_from_context(context.context)
-                    if session_id:
-                        await _send_image_to_session(session_id, url, "图好了～")
-                extra = (" Text output: " + "; ".join(texts)) if texts else ""
-                if ftype == "image":
-                    return f"Task completed. Output: image. Image has been sent to the user. IMAGE_URL: {url}{extra}"
-                if ftype == "video":
-                    _session_video_url_queue.setdefault(session_key, []).append(url)
-                    return (
-                        f"Task completed. Output: video. Do NOT call send_message_to_user for this video (it will become voice). "
-                        f"In your reply you MUST include only text containing {COMFYUI_VIDEO_PLACEHOLDER}; the plugin will send the video as a separate message.{extra}"
-                    )
-                return f"Task completed. Output: {ftype}. URL: {url}{extra}"
-            return "Task completed but no output file found."
-        if remaining < wait_threshold:
-            client_id = pending.get("client_id", "")
-            url, ftype, texts = await _wait_for_completion(server_ip, client_id, prompt_id, timeout=remaining + 120)
-            for k in list(_session_pending.keys()):
-                if _session_pending.get(k) == pending:
-                    _session_pending.pop(k, None)
-            _task_registry.pop(prompt_id, None)
-            if url:
-                if ftype == "image":
-                    if _is_local_image_url(url, server_ip):
-                        _session_image_url_queue.setdefault(session_key, []).append(url)
-                        extra = (" Text output: " + "; ".join(texts)) if texts else ""
-                        return (
-                            f"Task completed. Output: image. In your reply you MUST include exactly this placeholder to show the result image: {COMFYUI_IMAGE_PLACEHOLDER}. "
-                            f"Do not use any URL or markdown image. Example: '完成！{COMFYUI_IMAGE_PLACEHOLDER} 这是手办化效果。'{extra}"
-                        )
-                    session_id = _get_session_id_from_context(context.context)
-                    if session_id:
-                        await _send_image_to_session(session_id, url, "图好了～")
-                extra = (" Text output: " + "; ".join(texts)) if texts else ""
-                if ftype == "image":
-                    return f"Task completed. Output: image. Image has been sent to the user. IMAGE_URL: {url}{extra}"
-                if ftype == "video":
-                    _session_video_url_queue.setdefault(session_key, []).append(url)
-                    return (
-                        f"Task completed. Output: video. Do NOT call send_message_to_user for this video (it will become voice). "
-                        f"In your reply you MUST include only text containing {COMFYUI_VIDEO_PLACEHOLDER}; the plugin will send the video as a separate message.{extra}"
-                    )
-                return f"Task completed. Output: {ftype}. URL: {url}{extra}"
-            return "Task finished but no output file."
-        await asyncio.sleep(wait_threshold)
-        remaining_after = await _estimate_remaining_seconds(server_ip, prompt_id)
-        return f"Still in queue. Estimated remaining wait: about {remaining_after} seconds. Call comfyui_query_wait again to re-check or get result when ready."
+                results.append({"task_id": task_id, "status": "error", "message": "not found in registry"})
+                continue
+            
+            pending = dict(pending)
+            task_session_key = pending.get("session_key") or session_key
+            task_session_tag = pending.get("session_tag", "")
+            prompt_id = pending.get("prompt_id")
+            task_server_ip = pending.get("server_ip") or server_ip
+            
+            if not prompt_id or not task_server_ip:
+                results.append({"task_id": task_id, "status": "error", "message": "invalid task data"})
+                continue
+            
+            remaining = await _estimate_remaining_seconds(task_server_ip, prompt_id)
+            
+            if remaining == 0:
+                # 任务完成
+                url, ftype, texts = await _get_result_for_prompt(task_server_ip, prompt_id)
+                # 清理
+                for k in list(_session_pending.keys()):
+                    if _session_pending.get(k) and _session_pending.get(k).get("prompt_id") == prompt_id:
+                        _session_pending.pop(k, None)
+                _task_registry.pop(prompt_id, None)
+                # 从 session_tag_tasks 中移除
+                if task_session_tag and task_session_tag in _session_tag_tasks:
+                    if prompt_id in _session_tag_tasks[task_session_tag]:
+                        _session_tag_tasks[task_session_tag].remove(prompt_id)
+                
+                if url:
+                    extra = (" Text: " + "; ".join(texts)) if texts else ""
+                    if ftype == "image":
+                        if _is_local_image_url(url, task_server_ip):
+                            _session_image_url_queue.setdefault(task_session_key, []).append(url)
+                            results.append({
+                                "task_id": prompt_id,
+                                "status": "completed",
+                                "type": "image",
+                                "url": url,
+                                "description": extra.strip()
+                            })
+                        else:
+                            session_id = _get_session_id_from_context(context.context)
+                            if session_id:
+                                await _send_image_to_session(session_id, url, "图好了～")
+                            results.append({
+                                "task_id": prompt_id,
+                                "status": "completed", 
+                                "type": "image",
+                                "url": url,
+                                "description": extra.strip()
+                            })
+                    elif ftype == "video":
+                        _session_video_url_queue.setdefault(task_session_key, []).append(url)
+                        results.append({
+                            "task_id": prompt_id,
+                            "status": "completed",
+                            "type": "video", 
+                            "url": url,
+                            "description": extra.strip()
+                        })
+                    else:
+                        results.append({
+                            "task_id": prompt_id,
+                            "status": "completed",
+                            "type": ftype,
+                            "url": url,
+                            "description": extra.strip()
+                        })
+                else:
+                    results.append({
+                        "task_id": prompt_id,
+                        "status": "completed",
+                        "message": "no output file"
+                    })
+            elif remaining < wait_threshold:
+                # 等待时间不长，直接等待完成
+                client_id = pending.get("client_id", "")
+                url, ftype, texts = await _wait_for_completion(task_server_ip, client_id, prompt_id, timeout=remaining + 120)
+                # 清理
+                for k in list(_session_pending.keys()):
+                    if _session_pending.get(k) and _session_pending.get(k).get("prompt_id") == prompt_id:
+                        _session_pending.pop(k, None)
+                _task_registry.pop(prompt_id, None)
+                # 从 session_tag_tasks 中移除
+                if task_session_tag and task_session_tag in _session_tag_tasks:
+                    if prompt_id in _session_tag_tasks[task_session_tag]:
+                        _session_tag_tasks[task_session_tag].remove(prompt_id)
+                
+                if url:
+                    extra = (" Text: " + "; ".join(texts)) if texts else ""
+                    if ftype == "image":
+                        if _is_local_image_url(url, task_server_ip):
+                            _session_image_url_queue.setdefault(task_session_key, []).append(url)
+                            results.append({
+                                "task_id": prompt_id,
+                                "status": "completed",
+                                "type": "image",
+                                "url": url,
+                                "description": extra.strip()
+                            })
+                        else:
+                            session_id = _get_session_id_from_context(context.context)
+                            if session_id:
+                                await _send_image_to_session(session_id, url, "图好了～")
+                            results.append({
+                                "task_id": prompt_id,
+                                "status": "completed", 
+                                "type": "image",
+                                "url": url,
+                                "description": extra.strip()
+                            })
+                    elif ftype == "video":
+                        _session_video_url_queue.setdefault(task_session_key, []).append(url)
+                        results.append({
+                            "task_id": prompt_id,
+                            "status": "completed",
+                            "type": "video", 
+                            "url": url,
+                            "description": extra.strip()
+                        })
+                    else:
+                        results.append({
+                            "task_id": prompt_id,
+                            "status": "completed",
+                            "type": ftype,
+                            "url": url,
+                            "description": extra.strip()
+                        })
+                else:
+                    results.append({
+                        "task_id": prompt_id,
+                        "status": "completed",
+                        "message": "no output file"
+                    })
+            else:
+                # 仍在队列中
+                results.append({
+                    "task_id": prompt_id,
+                    "status": "pending",
+                    "message": f"still in queue, estimated ~{remaining} seconds"
+                })
+        
+        # 收集所有已完成任务的图片URL，准备下载到本地
+        completed_tasks = []
+        pending_count = 0
+        for r in results:
+            if isinstance(r, dict):
+                if r.get("status") == "completed" and r.get("type") == "image" and r.get("url", "").startswith("http"):
+                    completed_tasks.append(r)
+                elif r.get("status") == "pending":
+                    pending_count += 1
+            else:
+                if "still in queue" in str(r):
+                    pending_count += 1
+        
+        # 下载所有远程图片到本地
+        for task in completed_tasks:
+            url = task.get("url", "")
+            if url and url.startswith("http"):
+                local_path = await _download_url_to_local(url)
+                if local_path and local_path != url:
+                    task["local_path"] = local_path
+                    task["url"] = local_path  # 替换为本地路径
+        
+        # 返回 JSON 格式
+        response = {
+            "results": results,
+            "summary": {
+                "total": len(results),
+                "completed": len(results) - pending_count,
+                "pending": pending_count
+            }
+        }
+        if pending_count > 0:
+            response["message"] = f"{pending_count} task(s) still in queue. Call comfyui_query_wait again to check."
+        
+        return json.dumps(response, ensure_ascii=False, indent=2)
 
 
 @dataclass
@@ -1133,15 +1454,12 @@ class ComfyUIExecuteTool(FunctionTool[AstrAgentContext]):
     """
     执行指定的 ComfyUI 工作流。工作流名称需与 list_workflows 返回的 name 一致。
     文本参数通过 texts 传入；图片从当前会话消息中自动提取；若工作流需要图而消息无图，可传 image_urls（占位符），插件会下载并转 base64 注入。
+    ⚠️ 重要：如果需要生成多张图片（如 N 张），必须调用本工具 N 次（每次生成一张），所有任务会并行执行。
+    每次调用会返回一个 task_id，之后用 comfyui_query_wait（传入 session_tag）批量查询所有任务的结果。
     """
 
     name: str = "comfyui_execute"
-    description: str = (
-        "Execute a ComfyUI workflow by name. Use comfyui_list_workflows first to get valid names and required inputs. "
-        "Pass text arguments as texts array. Texts must follow the workflow's description and text_slots. "
-        "Images: auto-used from current message if any; if user refers to a previous message's image/video (e.g. 'add a monkey to that image'), prefer using qts_get_recent_messages to find that message, then qts_get_message_detail—the message content may contain 'ComfyUI 图片路径: /path' or 'ComfyUI 视频路径: /path'; use that path in image_urls. "
-        "Otherwise pass image_urls (URL or local path); do not pass raw base64 (use placeholder if needed)."
-    )
+    description: str = "执行 ComfyUI 工作流（生成多张图需多次调用）。"
     parameters: dict = Field(
         default_factory=lambda: {
             "type": "object",
@@ -1165,8 +1483,12 @@ class ComfyUIExecuteTool(FunctionTool[AstrAgentContext]):
                     "items": {"type": "string"},
                     "description": "Image source(s) when message has none. To get image from a previous message: prefer qts_get_recent_messages then qts_get_message_detail; content may contain 'ComfyUI 图片路径: /path' or 'ComfyUI 视频路径: /path'—use that path here. Otherwise use HTTP URL or local path (plugin data dir or data/agent/comfyui/input). Do not paste raw base64.",
                 },
+                "session_tag": {
+                    "type": "string",
+                    "description": "REQUIRED. The sender's QQ number (the person who sent the command). This is used to track all tasks for this user. Example: '123456789'. Do not use your own QQ number, use the sender's QQ number.",
+                },
             },
-            "required": ["workflow_name"],
+            "required": ["workflow_name", "session_tag"],
         }
     )
 
@@ -1183,11 +1505,19 @@ class ComfyUIExecuteTool(FunctionTool[AstrAgentContext]):
         texts = kwargs.get("texts") or []
         videos = list(kwargs.get("videos") or [])
         image_urls_arg = kwargs.get("image_urls") or []
+        # 自动获取发送者的 QQ 号作为 session_tag
+        sender_id = _get_sender_id_from_context(context.context)
+        session_tag = (kwargs.get("session_tag") or "").strip()
+        if not session_tag and sender_id:
+            session_tag = sender_id
+            logger.info("[ComfyUI Tool] Auto-filled session_tag with sender_id: %s", session_tag)
         if isinstance(image_urls_arg, str):
             image_urls_arg = [image_urls_arg]
         image_urls_arg = [u for u in image_urls_arg if u and isinstance(u, str)]
         if not workflow_name:
             return "workflow_name is required."
+        if not session_tag:
+            return "Cannot determine sender's QQ number. Please ensure the message contains user identification."
         config = _plugin_config
         if not config:
             return "Plugin config not available."
@@ -1204,7 +1534,28 @@ class ComfyUIExecuteTool(FunctionTool[AstrAgentContext]):
         workflow_file = find_workflow_file(
             workflow_name, len(texts), len(images_b64), len(videos), wf_dir
         )
+        # 获取工作流列表供错误提示使用
+        workflows = list_workflows_in_dir(wf_dir)
+        
         if not workflow_file:
+            # 检查是否有同名工作流但参数不匹配
+            matching_names = [w for w in workflows if w["name"] == workflow_name]
+            
+            if matching_names:
+                # 同名工作流存在，检查参数需求
+                required = []
+                for w in matching_names:
+                    info = parse_workflow_filename(w["filename"])
+                    if info:
+                        required.append(f"'{w['filename']}' (需要 texts={info['texts']}, images={info['images']}, videos={info.get('videos', 0)})")
+                
+                if required:
+                    return (
+                        f"工作流 '{workflow_name}' 存在，但参数不匹配。你传了 texts={len(texts)}, images={len(images_b64)}, videos={len(videos)}。\n"
+                        f"该工作流有以下版本可用：\n" + "\n".join(f"- {r}" for r in required) + "\n"
+                        f"请选择正确的版本（参数数量匹配的工作流），或提供正确数量的参数。"
+                    )
+            
             hint = ""
             if len(images_b64) == 0:
                 hint = (
@@ -1223,7 +1574,11 @@ class ComfyUIExecuteTool(FunctionTool[AstrAgentContext]):
             return "Workflow file format error: workflow filename does not match expected pattern (name+文本N+图片M.json)."
         wf_filename = Path(workflow_file).name
         descriptions = await _load_workflow_descriptions(config)
-        workflow_desc = (descriptions.get(wf_filename) or "").strip()
+        workflow_desc_data = descriptions.get(wf_filename)
+        if isinstance(workflow_desc_data, dict):
+            workflow_desc = workflow_desc_data.get("detailed", "") or workflow_desc_data.get("short", "")
+        else:
+            workflow_desc = str(workflow_desc_data) if workflow_desc_data else ""
         desc_reminder = ""
         if workflow_desc:
             desc_reminder = (
@@ -1254,15 +1609,27 @@ class ComfyUIExecuteTool(FunctionTool[AstrAgentContext]):
                 "server_ip": server_ip,
                 "client_id": client_id,
                 "session_key": session_key,
+                "session_tag": session_tag,
             }
             _session_pending[session_key] = pending_data
             if session_key != "default":
                 _session_pending["default"] = pending_data
             _task_registry[prompt_id] = pending_data
+            
+            # 注册到 session_tag_tasks
+            if session_tag not in _session_tag_tasks:
+                _session_tag_tasks[session_tag] = []
+            if prompt_id not in _session_tag_tasks[session_tag]:
+                _session_tag_tasks[session_tag].append(prompt_id)
+            
+            # 获取该 session_tag 下所有任务 UUID
+            all_uuids = _session_tag_tasks.get(session_tag, [])
+            uuid_list_str = ", ".join(f'"{u}"' for u in all_uuids)
+            
             return (
                 f"Workflow '{workflow_name}' submitted. Task ID (prompt_id): {prompt_id}. "
-                "Call comfyui_query_wait to wait for completion or get remaining time. "
-                f"You can pass task_id=\"{prompt_id}\" in comfyui_query_wait to check this specific task later (e.g. when user asks if it is done)."
+                f"You have {len(all_uuids)} task(s) with session_tag '{session_tag}'. All task IDs: [{uuid_list_str}]. "
+                "Use comfyui_query_wait with session_tag to check all tasks, or pass task_ids to check specific tasks."
                 + desc_reminder
             )
         except httpx.HTTPStatusError as e:
@@ -1409,19 +1776,40 @@ class ComfyUIPlugin(Star):
         # 先替换图片占位符
         for seg in chain:
             text = getattr(seg, "text", None) if seg is not None else None
-            if text is not None and COMFYUI_IMAGE_PLACEHOLDER in (text if isinstance(text, str) else "") and image_path_for_send:
+            if text is not None and COMFYUI_IMAGE_PLACEHOLDER in (text if isinstance(text, str) else ""):
                 parts = (text or "").split(COMFYUI_IMAGE_PLACEHOLDER)
+                # 重新从队列获取图片（每次占位符对应一张图）
+                current_iq = _session_image_url_queue.get(session_key) or _session_image_url_queue.get("default")
                 for i, p in enumerate(parts):
                     if p:
                         new_chain.append(Plain(p))
                     if i < len(parts) - 1:
-                        try:
-                            new_chain.append(Image.fromFileSystem(image_path_for_send))
-                        except AttributeError:
-                            new_chain.append(Image.from_file_system(image_path_for_send))
-                        # 在消息中追加路径，qts 等返回的 content 会包含此行，Bot 可解析后用于下一轮 comfyui_execute 的 image_urls
-                        if persistent_image_path:
-                            new_chain.append(Plain("\n" + COMFYUI_IMAGE_PATH_PREFIX + persistent_image_path))
+                        # 取一张图片
+                        img_path = None
+                        if current_iq and len(current_iq) > 0:
+                            img_url = current_iq.pop(0)
+                            # 下载并保存
+                            temp_img = await _download_image_to_temp(img_url) if img_url else None
+                            if temp_img and Path(temp_img).exists():
+                                perm_img = await _save_image_to_persistent_path(temp_img, session_key or "")
+                                if perm_img:
+                                    img_path = perm_img
+                                else:
+                                    img_path = temp_img
+                            else:
+                                # 尝试直接用 URL
+                                img_path = img_url
+                            # 更新队列
+                            if current_iq is not None and len(current_iq) == 0:
+                                ik = session_key if (session_key and _session_image_url_queue.get(session_key)) else "default"
+                                _session_image_url_queue.pop(ik, None)
+                        if img_path:
+                            try:
+                                new_chain.append(Image.fromFileSystem(img_path))
+                            except AttributeError:
+                                new_chain.append(Image.from_file_system(img_path))
+                            # 在消息中追加路径
+                            new_chain.append(Plain("\n" + COMFYUI_IMAGE_PATH_PREFIX + img_path))
             else:
                 new_chain.append(seg)
         # 视频不与文本混在同一条消息：另存到持久化路径，消息中带出路径，再单独发一条视频
@@ -1487,7 +1875,11 @@ class ComfyUIPlugin(Star):
                 return
             lines = ["工作流列表："]
             for w in workflows:
-                desc = descriptions.get(w["filename"], "") or "(未填写说明)"
+                desc_data = descriptions.get(w["filename"])
+                if isinstance(desc_data, dict):
+                    desc = desc_data.get("short", "") or "(未填写说明)"
+                else:
+                    desc = str(desc_data) if desc_data else "(未填写说明)"
                 lines.append(f"- {w['name']} ({w['filename']}): {desc}")
             yield event.plain_result("\n".join(lines))
             return
