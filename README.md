@@ -2,6 +2,20 @@
 
 将 ComfyUI 工作流封装为 LLM 可调用的工具。**向 BOT 描述你的目的，它会自动检查可用工作流并调用，最终将图片/视频等产物发送给你。**
 
+## 统一生图公共接口（1.1）
+
+1.1 在原有 LLM 工具之外提供独立的 `ComfyUIPublicService`，供“我会画给你看”等插件调用。旧的 `comfyui_execute`、文件名计数和三个顺序槽约定保持兼容；新接口不调用这些工具的私有函数。
+
+公共接口支持：
+
+- API/清单版本、结构化工作流列表、内容指纹和兼容性报告；
+- 正面提示词、负面提示词、身份/服装/背景/风格/控制参考图、遮罩、视频、Seed、步数、CFG、Sampler、Scheduler 和 LoRA 等命名槽；
+- ANIMA/Qwen 编码、IPAdapter、FaceID/InstantID/PuLID、ControlNet、多阶段和多输出工作流识别；
+- 指纹绑定的手动映射、工作流变化失效、提交、状态、结果和取消；
+- 自定义节点解析器注册，无法确定的工作流会失败关闭并要求手动确认。
+
+因此 ANIMA 不是固定绑定某一份工作流。只要另一份工作流能够被识别，或提供通过验证的手动映射，同一路线即可切换；模型、节点和输入能力不满足时不会静默提交。
+
 > 已验证 **Ubuntu Server** 上部署可用。
 
 ---
@@ -33,7 +47,7 @@
 
 ## 目标功能（技术说明）
 
-**任意**在 ComfyUI 上能跑通的工作流，只要把「需要由 LLM/用户传入」的**文本、图片、视频**入口，换成约定好的几类节点（Simple String、ETN_LoadImageBase64、VHS_LoadVideo），即可接入 AstrBot，由 LLM 自动注入参数并执行。
+原 LLM 工具继续使用 Simple String、ETN_LoadImageBase64、VHS_LoadVideo 顺序槽。统一生图公共接口则使用经过识别或手动确认的命名槽，可适配更多模型节点和参考图角色。
 
 - **约定**：可注入的入口仅限上述三类节点；工作流里其他逻辑（模型、采样、ControlNet、多步推理等）一律保持原样。
 - **流程**：在 ComfyUI 中设计好工作流 → 导出 API 格式 JSON → 按规范命名（见第四节）→ 上传到本插件并填写说明，即可被 LLM 选用并调用。
@@ -190,4 +204,3 @@
 - 推荐安装 [astrbot_plugin_image_url_base64_to_mcp](https://github.com/Thetail001/astrbot_plugin_image_url_base64_to_mcp)，以便在「用户引用之前消息的图」时通过 `get_image_from_context` + `image_urls` 完成改图。
 
 ---
-

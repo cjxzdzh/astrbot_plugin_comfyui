@@ -1663,7 +1663,7 @@ class ComfyUIExecuteTool(FunctionTool[AstrAgentContext]):
     "comfyui",
     "ComfyUI",
     "ComfyUI 工作流 LLM 工具：执行/查询工作流/等待查询/状态；支持配置上传与工作流说明",
-    "1.0.1",
+    "1.1.0",
     "",
 )
 class ComfyUIPlugin(Star):
@@ -1679,10 +1679,18 @@ class ComfyUIPlugin(Star):
             ComfyUIExecuteTool(),
         )
         self._web_server = None  # ManagementServer 实例，在 initialize 中启动
+        self.public_service = None
 
     async def initialize(self) -> None:
         """插件加载完成后启动工作流管理页（若启用）。"""
         config = self.config or {}
+        from .public_service import ComfyUIPublicService
+        server_ip, client_id = _get_server_config(config)
+        self.public_service = ComfyUIPublicService(
+            workflows_dir=WORKFLOWS_DIR,
+            server_ip=server_ip,
+            client_id=client_id,
+        )
         enabled = bool(getattr(config, "webui_enabled", True))
         if not enabled:
             logger.info("ComfyUI 工作流管理页已禁用")

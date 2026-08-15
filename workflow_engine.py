@@ -12,7 +12,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from astrbot.api import logger
+try:
+    from astrbot.api import logger
+except ImportError:  # Allows contract tests outside an AstrBot process.
+    import logging
+
+    logger = logging.getLogger(__name__)
 
 
 def parse_workflow_filename(filename: str) -> Optional[Dict[str, Any]]:
